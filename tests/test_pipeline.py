@@ -155,12 +155,13 @@ def test_gutenberg_exact_match_two_formats():
     assert all(c.score == 90 for c in cands)
 
 
-def test_gutenberg_gutendex_failure_returns_empty():
+def test_gutenberg_service_failure_is_reported():
     cfg = Config(Path("."), Path("."), "", 1.0, 5, 1, ["gutenberg"])
     fc = FakeClient()
     fc.queue["gutendex.com"] = FakeResponse(503)
     spec = WorkSpec(key="k", title="Whatever", formats=["epub"])
-    assert GutenbergAdapter(cfg).lookup(fc, spec) == []
+    with pytest.raises(RuntimeError, match='could not be reached'):
+        GutenbergAdapter(cfg).lookup(fc, spec)
 
 
 OL = {"docs": [{

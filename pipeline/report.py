@@ -11,17 +11,22 @@ def write(resolutions: list[Resolution], out_dir: Path) -> tuple[Path, Path]:
 
     lines = ["# Acquisition report", "", f"- resolved: {len(ok)}", f"- unresolved: {len(bad)}", ""]
     if ok:
-        lines += ["| spec | files | source(s) |", "|---|---|---|"]
+        lines += ["| spec | files | outcome |", "|---|---|---|"]
         for r in ok:
             files = ", ".join(p.name for p in r.saved)
             lines.append(f"| {r.spec.key} | {files} | {r.detail} |")
+        lines.append("")
+
+    if bad:
+        lines.extend(["## Pending", ""])
+        lines.extend(f"- {r.spec.title} — {r.detail}" for r in bad)
         lines.append("")
 
     report_path = out_dir / "report.md"
     report_path.write_text("\n".join(lines), encoding="utf-8")
 
     wanted = ["# Wanted", "",
-              "No open-access copy downloaded for these. Decide each one yourself:",
+              "No copy downloaded from the enabled sources for these titles:",
               "the links are search pages, not downloads.", ""]
     for r in bad:
         wanted.append(f"## {r.spec.title}")

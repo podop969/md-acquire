@@ -17,12 +17,11 @@ class UnpaywallAdapter(Adapter):
             f"https://api.unpaywall.org/v2/{spec.doi}",
             params={"email": self.cfg.contact_email},
         )
+        if r.status_code == 404:
+            return []
         if r.status_code != 200:
-            return []
-        try:
-            data = r.json()
-        except ValueError:
-            return []
+            raise RuntimeError(f"Catalogue returned HTTP {r.status_code}.")
+        data = r.json()
         best = data.get("best_oa_location") or {}
         others = [x for x in (data.get("oa_locations") or []) if x and x != best]
         year = data.get("year") or None

@@ -41,10 +41,11 @@ def test_arxiv_builds_pdf_candidates_and_scores_exact_match(fake_client, make_co
     assert out[1].score == 55                       # partial
 
 
-def test_arxiv_returns_empty_on_non_200(fake_client, make_config, make_spec):
+def test_arxiv_reports_catalogue_failure(fake_client, make_config, make_spec):
     client = fake_client({"export.arxiv.org": FakeResponse(503)})
 
-    assert ArxivAdapter(make_config()).lookup(client, make_spec()) == []
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        ArxivAdapter(make_config()).lookup(client, make_spec())
 
 
 def test_arxiv_queries_title_and_first_author(fake_client, make_config, make_spec):
@@ -137,7 +138,8 @@ def test_gutenberg_extracts_epub_and_pdf_only(fake_client, make_config, make_spe
 def test_gutenberg_empty_on_error(fake_client, make_config, make_spec):
     client = fake_client({"gutendex.com": FakeResponse(502)})
 
-    assert GutenbergAdapter(make_config()).lookup(client, make_spec()) == []
+    with pytest.raises(RuntimeError, match='could not be reached'):
+        GutenbergAdapter(make_config()).lookup(client, make_spec())
 
 
 def test_gutenberg_nonexact_never_shadows_exact(fake_client, make_config, make_spec):

@@ -50,11 +50,16 @@ logger = logging.getLogger(__name__)
 
 
 class GridClickDownloader:
-    def __init__(self, download_dir="downloads", wait_time=30, proxy=None):
+    def __init__(self, download_dir="downloads", wait_time=30, proxy=None,
+                 base_url="https://annas-archive.org", chrome_version=None,
+                 browser_executable_path=None, user_data_dir=None):
         """
         Anna's Archive downloader that clicks EVERYWHERE to find Cloudflare checkbox
         """
-        self.base_url = "https://annas-archive.org"
+        self.base_url = base_url.rstrip('/')
+        self.chrome_version = chrome_version
+        self.browser_executable_path = browser_executable_path
+        self.user_data_dir = user_data_dir
         self.download_dir = download_dir
         self.wait_time = wait_time
         self.proxy = proxy
@@ -112,7 +117,12 @@ class GridClickDownloader:
             options.add_experimental_option("prefs", prefs)
 
             # Create driver
-            driver = uc.Chrome(options=options, use_subprocess=False, version_main=138)
+            driver = uc.Chrome(
+                options=options, use_subprocess=False,
+                version_main=self.chrome_version,
+                browser_executable_path=self.browser_executable_path,
+                user_data_dir=self.user_data_dir,
+            )
 
             # Apply stealth
             self._apply_stealth(driver)
@@ -301,6 +311,19 @@ class GridClickDownloader:
             logger.error(f"❌ Human-like click failed: {e}")
             return False
 
+    def challenge_present(self):
+        """Detect a visible challenge, not provider names in scripts or footer HTML."""
+        title = self.driver.title.lower()
+        if any(marker in title for marker in ('just a moment', 'ddos-guard', 'security check')):
+            return True
+        text = self.driver.find_element(By.TAG_NAME, 'body').text.lower()
+        if any(marker in text for marker in (
+                'verify you are human', 'verify that you are human',
+                'checking your browser', 'performing security verification')):
+            return True
+        return any(element.is_displayed() for element in self.driver.find_elements(
+            By.CSS_SELECTOR, '#challenge-form, #cf-challenge-running, .cf-turnstile'))
+
     def handle_cloudflare_grid_click(self):
         """Handle Cloudflare by clicking EVERYWHERE in a grid pattern"""
         try:
@@ -308,17 +331,7 @@ class GridClickDownloader:
 
             time.sleep(3)  # Let page stabilize
 
-            page_text = self.driver.page_source.lower()
-            cloudflare_indicators = [
-                "verify you are human",
-                "checking your browser",
-                "security check",
-                "cloudflare",
-                "challenge-form",
-                "turnstile"
-            ]
-
-            is_cloudflare = any(indicator in page_text for indicator in cloudflare_indicators)
+            is_cloudflare = self.challenge_present()
 
             if is_cloudflare:
                 logger.info("🚨 Cloudflare challenge detected!")
@@ -985,22 +998,9 @@ class GridClickDownloader:
                 logger.error("❌ No search results found with any method")
                 return False
 
-            # Click the result
-            logger.info(f"🖱️ Clicking first search result...")
-            self.driver.execute_script("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});",
-                                       first_result)
-            time.sleep(2)
-
-            try:
-                first_result.click()
-            except:
-                self.driver.execute_script("arguments[0].click();", first_result)
-
-            time.sleep(random.uniform(3, 6))
-
-            # Now go directly to download attempt from the book detail page
-            logger.info("📥 Going to download from book detail page...")
-            return self.attempt_download_from_current_page(click_method)
+            # Try equivalent title results; a catalogue record may have no hosted copy.
+            from selected_download import download_search_results
+            return download_search_results(self, first_result)
 
         except Exception as e:
             logger.error(f"❌ Search processing error: {str(e)}")
@@ -1272,106 +1272,9 @@ class GridClickDownloader:
             return False
 
     def attempt_download_from_current_page(self, click_method="grid"):
-        """FIXED: Attempt download directly from the current book page (skip finding another book)"""
-        try:
-            logger.info("📥 Attempting download from current book page...")
-
-            # Handle Cloudflare on book page
-            if click_method == "grid":
-                success = self.handle_cloudflare_grid_click()
-            elif click_method == "random":
-                success = self._click_everywhere_random()
-            elif click_method == "spiral":
-                success = self._click_everywhere_spiral()
-
-            if not success:
-                logger.warning("⚠️ Book page Cloudflare handling failed")
-
-            time.sleep(random.uniform(2, 4))
-
-            # FIXED: Look specifically for slow download link first
-            logger.info("🔍 Looking for slow download link...")
-            slow_download_link = None
-
-            # Try multiple selectors for slow download
-            slow_download_selectors = [
-                "a[href*='slow_download']",
-                "a:contains('Slow download')",
-                "a:contains('slow download')",
-                "a[href*='slowdownload']"
-            ]
-
-            for selector in slow_download_selectors:
-                try:
-                    if 'contains' in selector:
-                        # Use XPath for text-based search
-                        xpath_selector = f"//a[contains(text(), 'slow download') or contains(text(), 'Slow download')]"
-                        slow_download_link = self.driver.find_element(By.XPATH, xpath_selector)
-                    else:
-                        slow_download_link = self.driver.find_element(By.CSS_SELECTOR, selector)
-
-                    if slow_download_link:
-                        logger.info(f"📥 Found slow download link")
-                        break
-                except:
-                    continue
-
-            # If no slow download found, try general download selectors
-            if not slow_download_link:
-                logger.info("🔍 Slow download not found, looking for any download link...")
-                download_selectors = [
-                    "a[href*='fast_download']",
-                    "a[href*='download']",
-                    "a:contains('Download')",
-                    "a:contains('download')"
-                ]
-
-                for selector in download_selectors:
-                    try:
-                        if 'contains' in selector:
-                            # Use XPath for text-based search
-                            xpath_selector = f"//a[contains(text(), 'download') or contains(text(), 'Download')]"
-                            slow_download_link = self.driver.find_element(By.XPATH, xpath_selector)
-                        else:
-                            slow_download_link = self.driver.find_element(By.CSS_SELECTOR, selector)
-
-                        if slow_download_link:
-                            logger.info(f"📥 Found download link")
-                            break
-                    except:
-                        continue
-
-            # If still no download link found, search all links
-            if not slow_download_link:
-                logger.info("🔍 No specific download link found, searching all links...")
-                all_links = self.driver.find_elements(By.TAG_NAME, "a")
-                for link in all_links:
-                    href = link.get_attribute('href')
-                    text = link.text.lower()
-                    if href and ('download' in href.lower() or 'download' in text):
-                        slow_download_link = link
-                        logger.info(f"📥 Found download link in general search")
-                        break
-
-            if slow_download_link:
-                logger.info("✅ Clicking download link")
-                self.driver.execute_script("arguments[0].scrollIntoView();", slow_download_link)
-                time.sleep(1)
-
-                try:
-                    slow_download_link.click()
-                except:
-                    self.driver.execute_script("arguments[0].click();", slow_download_link)
-
-                # Handle download page
-                return self.handle_download_page(click_method)
-            else:
-                logger.warning("❌ No download links found on current page")
-                return False
-
-        except Exception as e:
-            logger.error(f"❌ Download attempt failed: {str(e)}")
-            return False
+        """Download only through free mirrors belonging to the selected record."""
+        from selected_download import download_current_record
+        return download_current_record(self)
 
     def attempt_download(self, click_method="grid"):
         """DEPRECATED: Legacy method - use attempt_download_from_current_page instead"""

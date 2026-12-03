@@ -55,7 +55,26 @@ function render() {
         message.textContent = 'Opened the book’s folder.';
       } catch (e) { message.textContent = e.message; }
     };
-    actions.append(read, folder); card.append(cover, title, author, details, actions); grid.append(card);
+    actions.append(read, folder);
+    if (book.format === 'epub') {
+      const retry = document.createElement('button');
+      retry.textContent = 'Look for PDF';
+      retry.onclick = async () => {
+        retry.disabled = true;
+        try {
+          const response = await fetch('/library/look-for-pdf', {method:'POST',
+            headers:{'Content-Type':'application/json', 'X-UI-Token':TOKEN}, body:JSON.stringify({id:book.id})});
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.busy ? 'A download is already running.' : result.error);
+          location.assign('/#download-status');
+        } catch (error) {
+          message.textContent = error.message;
+          retry.disabled = false;
+        }
+      };
+      actions.append(retry);
+    }
+    card.append(cover, title, author, details, actions); grid.append(card);
     if (book.format === 'pdf') { cover.dataset.id = book.id; thumbnails.observe(cover); }
   }
 }

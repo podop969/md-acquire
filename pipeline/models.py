@@ -5,6 +5,12 @@ from pathlib import Path
 from typing import Optional
 
 
+def formats_complete(requested, saved, policy='all'):
+    if policy == 'first_available':
+        return bool(set(requested) & set(saved))
+    return set(requested) <= set(saved)
+
+
 @dataclass
 class WorkSpec:
     key: str

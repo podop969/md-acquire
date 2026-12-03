@@ -5,8 +5,8 @@
 # - cli.run(cfg, spec_paths, only, dry_run) -- spec_paths is required
 # - per-file parse tolerance so one malformed spec never kills a nightly run
 #
-# Manifest is the source of truth: a spec is "done" only when every requested
-# format has a manifest entry AND the file still exists on disk.
+# Manifest is the source of truth: saved files must still exist. Completion
+# requires one accepted format in first_available mode, every format in all mode.
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import cli
 from .config import Config
-from .models import WorkSpec
+from .models import WorkSpec, formats_complete
 from .spec import parse_file
 
 
@@ -47,10 +47,11 @@ def completed_formats(manifest_path: Path, out_dir: Path) -> dict[str, set[str]]
     return done
 
 
-def pending_specs(specs: list[WorkSpec], done: dict[str, set[str]], force: bool = False) -> list[WorkSpec]:
+def pending_specs(specs: list[WorkSpec], done: dict[str, set[str]], force: bool = False,
+                  format_policy: str = 'all') -> list[WorkSpec]:
     if force:
         return list(specs)
-    return [s for s in specs if not all(f in done.get(s.key, set()) for f in s.formats)]
+    return [s for s in specs if not formats_complete(s.formats, done.get(s.key, set()), format_policy)]
 
 
 def _load_specs(specs_dir: Path) -> list[WorkSpec]:
@@ -82,7 +83,7 @@ def run(cfg: Config, force: bool = False, dry_run: bool = False,
         return []
 
     done = completed_formats(cfg.out_dir / "manifest.jsonl", cfg.out_dir)
-    todo = pending_specs(specs, done, force=force)
+    todo = pending_specs(specs, done, force=force, format_policy=cfg.download_format_policy)
     if not todo:
         print(f"all {len(specs)} specs complete (use --force to re-fetch)")
         return []

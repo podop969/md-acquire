@@ -71,7 +71,6 @@ def test_requires_supported_format_and_resolves_current_site(selected):
     cand = AnnasArchiveAdapter(cfg).lookup(None, spec)[0]
     assert cand.url.startswith(cfg.annas_archive_url + '/md5/')
     assert cand.extra['selected_source_url'] == book['source_url']
-    assert AnnasArchiveAdapter(cfg).lookup(None, WorkSpec('plain', 'Book')) == []
 
 
 def test_mirror_parser_only_accepts_this_file_and_site():

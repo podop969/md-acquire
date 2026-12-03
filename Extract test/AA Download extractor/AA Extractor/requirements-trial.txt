@@ -1,0 +1,7 @@
+undetected-chromedriver==3.5.5
+selenium>=4.9,<5
+PyAutoGUI==0.9.54
+# undetected-chromedriver imports distutils, supplied by setuptools on Python 3.12.
+setuptools>=70,<83
+beautifulsoup4>=4.12,<5
+PyYAML>=6.0

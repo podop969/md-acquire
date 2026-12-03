@@ -5,9 +5,40 @@ Give it folders of Markdown specs for books/papers. It finds open, legal copies
 DOIs), downloads PDF/EPUB, verifies the file really is that format, records a
 provenance manifest, and writes a report.
 
-It can also download a specific PDF/EPUB explicitly selected from Anna's Archive
-through a visible browser. Verification and waiting steps may require your
-interaction. Unresolved specs get manual search links in the wanted list.
+Anna’s Archive also participates in title-and-author lookup and downloads through
+a background browser in the dashboard. Verification may require your interaction. Unresolved books
+get manual search links in the wanted list.
+
+## Search and fetch multiple books
+
+Enter up to 20 book titles, one per line, in the dashboard. Optionally use
+`Title | Author` to disambiguate a title. Click **Search books** to check all enabled
+catalogues. Adaptations, retellings, and unrelated titles are excluded from the
+choices for an exact-title search. Clear matches are selected automatically;
+agreement between independent sources can distinguish same-title books. Use
+the dropdown if the author is still ambiguous. Click **Fetch N books** once
+to queue all selected books. You do not need to choose a download source or add
+each book to specs separately.
+
+Fetch discovers copies across all enabled sources, including Anna’s Archive for
+ordinary title-only specs. The dashboard defaults to **PDF only**. Choose
+**PDF first, allow EPUB** to accept an EPUB when no matching PDF downloads.
+Fetch saves that format choice in each selected book’s spec. A PDF-only book
+stays pending until a PDF is saved. The download results and report explain
+missing PDFs, failed transfers, and reported source errors.
+
+In **My library**, choose **Look for PDF** on an EPUB to queue a PDF-only
+search and keep the existing file and reading position.
+
+The repository uses `download_format_policy: first_available` for bulk runs.
+Set it to `all` to require every listed format during bulk runs. A batch runs books sequentially so
+only one verification browser is used at a time. Search results are metadata,
+not proof that a downloadable copy exists. Unpaywall checks DOI-based copies
+during Fetch rather than free-text catalogue search.
+
+Verification prompts and ambiguous matches are the remaining cases where the
+app may need your input. The optional local interface check is
+`python tests/browser_batch_smoke.py`; it uses sample files and mocked catalogues.
 
 ## Library and reader
 
@@ -77,23 +108,59 @@ Outputs in `library/`:
 
 ## Anna's Archive search and selected-file downloads
 
+The dashboard uses Playwright with installed Chrome. Start it with the project's environment.
+
+```sh
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pipeline.webui --open
+```
+
+On later runs, `sh scripts/ui.sh` starts the dashboard on macOS/Linux.
+
+With `in_app_verification: true`, Search and Fetch reuse a background Chrome
+session. The project sets `show_verification_prompts: false`. It waits up to 12 seconds
+for a recognized site check to clear, then skips the blocked source or mirror.
+Set `show_verification_prompts: true` to enable the optional **Browser verification** panel. Click
+inside the view or focus it and use the keyboard. Escape releases keyboard focus.
+The browser stays available during a fetch batch and closes after two idle minutes.
+Its dedicated profile uses the configured profile path with a `-dashboard` suffix.
+Some sites may reject headless Chrome. To use the separate browser window again,
+set `in_app_verification: false`. Command-line runs use the configured browser
+engine directly. The experimental engine requires `requirements-annas-experimental.txt`. Another matching file or source is tried when a candidate fails.
+
+`annas_archive_browser_engine: experimental` uses Google Chrome with its own
+profile, waits for automatic browser checks, and tries visible verification
+checkboxes inside that window. It does not require desktop mouse control, access
+to your personal Chrome profile, or a VPN extension. Some challenges still need
+manual completion; this is not a guarantee of automatic CAPTCHA solving.
+The local download timeout is 900 seconds to accommodate slow mirrors.
+The integration does not import or run files from `Extract test`.
+On 2026-11-21, the integrated engine returned eight live search results and
+downloaded the complete 24,837,384-byte *Pride and Prejudice* EPUB, passing its
+selected-record MD5 and ZIP integrity checks after switching from a failed mirror.
+
+To use the existing Playwright path, set `annas_archive_browser_engine: playwright`
+(also the default when omitted). Chromium and Edge channels apply to that engine;
+the experimental engine requires Chrome. Native Apple Silicon driver handling is
+included; Windows, Linux, and Intel Mac support still need live testing.
+
 The UI can include Anna's Archive metadata alongside the other search sources.
 Install `requirements.txt`, add `annas_archive` to `adapters` in `config.yaml`,
 and set `annas_archive_url` to the site's base address (default:
 `https://annas-archive.gl`). This repository's config enables it.
 Restart the UI after updating dependencies and code. The repository's config
-sets `annas_archive_mode: browser`: only Anna's Archive opens a visible browser.
+sets `annas_archive_mode: browser` for Anna’s Archive searches.
 Open Library, Gutenberg, and arXiv keep their HTTP/API search paths; Unpaywall
 still checks DOIs during fetching.
 
 Search requests use `/search?q=<encoded query>&check=1`. BeautifulSoup extracts
-up to eight records, including titles, authors, listed formats, and source-page
-links. **Add to specs** saves the exact Anna record for PDF/EPUB results:
-`source: annas_archive`, `source_url: https://…/md5/<hash>`, and
-`source_format: epub` (or `pdf`). Other file types cannot be added for downloading.
-Listed formats describe the record, not verified download availability.
+up to eight records with titles, authors, formats, and source-page links. General
+Fetch requests match title and author and turn PDF/EPUB records into download
+candidates. Existing specs with `source: annas_archive`, `source_url`, and
+`source_format` still retain their explicit file selection; the new batch UI
+creates general specs that can use any enabled source.
 
-**Fetch** prioritizes this selected file. It opens the book page, extracts its
+For each Anna candidate, **Fetch** opens its book page and extracts its
 free partner-server links, and follows the first one. Once a visible download
 or copy-link control is ready, the app reads the supplied file URL and transfers
 it using the verified browser context's cookie jar. You do not need to copy or
@@ -115,19 +182,14 @@ host, and SHA256 without storing signed download URLs or session cookies.
 If this candidate fails, existing sources may still supply a fallback for the
 requested format; the log and manifest identify which source actually succeeded.
 
-Older specs created before this feature have no record link. Re-add the desired
-Anna result to create a new linked spec; the old spec and any notes are preserved.
-Different Anna file IDs remain separate even if titles match. Dry runs do not
-open a download browser. Downloads always use the browser, even if search mode
-is `http`.
+Older general specs now search Anna’s Archive automatically; no record link or
+re-adding is required. Existing explicitly pinned records remain distinct from
+general book entries. Dry runs search for candidates but do not download files.
 
-Anna's Archive runs in a separate dashboard request, so other results appear
-while browser verification is pending. Complete any verification yourself in
-the browser window. It closes after results are read or after
-`annas_archive_browser_timeout` seconds (default 120, allowed 10–300). Closing
-the window early cancels that source. One Anna browser operation (search or
-download) runs at a time; other-source searches and downloads are independent.
-If an Anna search is still open, finish it before fetching an Anna file.
+Enabled catalogues are searched concurrently for each book; batch books are
+searched sequentially to avoid overlapping browser sessions. Search windows
+close after results are read or after `annas_archive_browser_timeout` seconds
+(default 120, allowed 10–300). One Anna browser operation runs at a time.
 
 Install the dependencies using the Python that runs the UI. With the default
 `annas_archive_browser_channel: chrome`, Google Chrome must be installed.
@@ -148,23 +210,26 @@ timeouts, and layout changes produce warnings without discarding other results.
 
 Exact normalized title match beats fuzzy. Year bonus: +8 when edition_pref is
 "latest" and a year is known, +5 when the candidate year satisfies year_min.
-Format preference follows the spec's `formats` order. Per format the ranked
-candidates are tried in order until one downloads and validates, so one flaky
-mirror can't sink a spec.
+In `first_available` mode, PDF candidates are tried before EPUB and fetching
+stops after one valid copy. In `all` mode, each requested format is required.
+Within each format, candidates are tried by score until one validates.
 
 ## Source behavior
 
 Title-based lookup uses arXiv, Project Gutenberg (+Gutendex), Open Library
-public scans, and Unpaywall-reported OA copies. Anna's Archive downloads are
-attempted only for specs retaining a user-selected record link; its license is
-recorded as unverified. Login, browser verification, and access restrictions
+public scans, Unpaywall-reported OA copies, and Anna’s Archive title/author
+matches. Anna’s Archive licenses are recorded as unverified. Login, browser verification, and access restrictions
 are not bypassed. Unresolved specs receive manual links in the wanted list.
 
 ## Download status
 
 The dashboard displays the current book, source, elapsed time, and download stage above the log. It shows received bytes for streamed downloads and a progress bar when the server supplies a usable file size. Browser transfers show their stage without an estimated percentage.
 
-For Anna’s Archive, the status card indicates when you may need to complete browser verification. Transfers continue automatically when a supported download link becomes available. Files are checked before being reported as saved. Missing requested formats are reported as partial downloads; authorization, connection, and certificate failures have readable explanations. Completed results remain visible across page reloads until another job starts or the server restarts.
+A batch with both saved and unresolved books is labelled **Partly completed**,
+with separate counts and per-book outcomes. Source outages are distinguished
+from a successful search returning no matching copies.
+
+For Anna’s Archive, the status card indicates when you may need to complete browser verification. Transfers continue automatically when a supported download link becomes available. Files are checked before being reported as saved. In `all` mode, missing requested formats are reported as partial downloads; authorization, connection, and certificate failures have readable explanations. Completed results remain visible across page reloads until another job starts or the server restarts.
 
 ## Licence
 

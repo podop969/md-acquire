@@ -19,7 +19,11 @@ class GutenbergAdapter(Adapter):
     def lookup(self, client: Client, spec: WorkSpec) -> list[Candidate]:
         out: list[Candidate] = []
         exact: dict[str, Candidate] = {}
-        for book in self._via_gutendex(client, spec) or self._via_gutenberg_org(client, spec):
+        self._available = False
+        books = self._via_gutendex(client, spec) or self._via_gutenberg_org(client, spec)
+        if not self._available:
+            raise RuntimeError('Gutenberg search services could not be reached. Other enabled sources will still be tried.')
+        for book in books:
             title = book.get("title", "")
             exactness = 90 if _norm(title) == _norm(spec.title) else 55
             fmts = self._formats_of(book)
@@ -47,8 +51,10 @@ class GutenbergAdapter(Adapter):
             r = client.get("https://gutendex.com/books", params={"search": spec.title})
             if r.status_code != 200:
                 return []
+            data = r.json()
+            self._available = True
             results = []
-            for book in (r.json().get("results") or [])[:8]:
+            for book in (data.get("results") or [])[:8]:
                 results.append({
                     "id": book.get("id"), "title": book.get("title", ""),
                     "formats": book.get("formats") or {}, "year": None,
@@ -62,6 +68,7 @@ class GutenbergAdapter(Adapter):
             r = client.get("https://www.gutenberg.org/ebooks/search/?query=" + spec.title)
             if r.status_code != 200:
                 return []
+            self._available = True
             books: list[dict] = []
             for m in re.finditer(
                 r'href="(/ebooks/(\d+))"[^>]*>\s*<b>(.*?)</b>', r.text, re.S

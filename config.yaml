@@ -5,11 +5,15 @@ min_interval: 1.0       # seconds between requests to the same host
 timeout: 30
 retries: 3
 adapters: [arxiv, openlibrary, gutenberg, unpaywall, annas_archive]
+# Save one working copy: PDF first, then EPUB if no PDF can be downloaded.
+download_format_policy: first_available
 # Experimental metadata search; uses /search?q=...&check=1.
 annas_archive_url: "https://annas-archive.gl"
 annas_archive_mode: browser
+in_app_verification: false
 annas_archive_browser_channel: chrome
+annas_archive_browser_engine: experimental
 annas_archive_browser_timeout: 120
 # Dedicated browser profile; separate from your normal Chrome profile.
-annas_archive_profile_dir: ".browser/annas-archive"
-annas_archive_download_timeout: 300  # includes browser verification, waiting, and transfer
+annas_archive_profile_dir: ".browser/annas-experimental"
+annas_archive_download_timeout: 900  # includes browser verification, waiting, and slow transfers

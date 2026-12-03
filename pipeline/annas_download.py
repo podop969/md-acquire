@@ -136,144 +136,164 @@ async def _capture_download(cand, tmp: Path, cfg) -> dict:
         except Error as exc:
             raise RuntimeError('Could not open the Anna download browser. Check the browser installation and close other windows using its profile.') from exc
         try:
-            downloads = asyncio.Queue()
-            navigation_errors = []
-            def attach(page):
-                page.on('download', lambda item: downloads.put_nowait(item))
-                def failed(request):
-                    failure = request.failure or ''
-                    # ERR_ABORTED is normal when navigation turns into a download.
-                    if request.is_navigation_request() and failure != 'net::ERR_ABORTED':
-                        navigation_errors.append((page, failure))
-                page.on('requestfailed', failed)
-            context.on('page', attach)
-            for existing in context.pages:
-                attach(existing)
-            page = context.pages[0] if context.pages else await context.new_page()
-            print("  -> Anna's Archive: complete any browser verification in the window that opens.", flush=True)
-            emit('waiting', 'Loading the source page. Complete browser verification if prompted.')
-            try:
-                await page.goto(cand.url, wait_until='domcontentloaded', timeout=30000)
-            except BrowserTimeout:
-                pass
-            slow_url = None
-            mirrors = []
-            clicked = False
-            switch_mirror = False
-            last_state = None
-            transfer_started = None
-            last_failure = ''
-            while True:
-                if not downloads.empty():
-                    item = downloads.get_nowait()
-                    print('  -> receiving selected file; validating after transfer...', flush=True)
-                    try:
-                        emit('downloading', 'Receiving the selected file through the browser.')
-                        await item.save_as(str(tmp))
-                        return {'download_host': urlsplit(item.url).hostname,
-                                'partner_page': slow_url or '', 'transport': 'browser'}
-                    except Error:
-                        print('  -> partner transfer failed; trying the next listed free mirror.', flush=True)
-                        tmp.unlink(missing_ok=True)
-                        switch_mirror = True
-                if not context.pages:
-                    raise RuntimeError('Download browser was closed before a file arrived.')
-                if page.is_closed():
-                    page = context.pages[0]
-                # A popup's initial request can fail before Playwright emits its
-                # page event. Detect Chrome's error page as well as requestfailed.
-                for tab in list(context.pages):
-                    try:
-                        code = tab.locator('#error-code')
-                        if await code.count():
-                            reason = (await code.inner_text(timeout=1000)).strip()
-                            if reason.upper().startswith('NET::ERR_') and not any(p == tab for p, _ in navigation_errors):
-                                navigation_errors.append((tab, reason))
-                    except Error:
-                        pass
-                if navigation_errors and slow_url:
-                    for failed_page, reason in navigation_errors:
-                        last_failure = reason
-                        print(f'  -> partner connection failed ({reason}); trying the next free mirror.', flush=True)
-                        if failed_page != page:
-                            with suppress(Error):
-                                await failed_page.close()
-                    navigation_errors.clear()
-                    switch_mirror = True
-                if transfer_started is not None and time.monotonic() - transfer_started > 60:
-                    last_failure = 'no file arrived from this mirror within 60 seconds'
-                    print('  -> no file arrived; trying the next listed free mirror.', flush=True)
-                    switch_mirror = True
-                if switch_mirror:
-                    emit('retrying', 'The mirror failed. Trying another listed free mirror.')
-                    if not mirrors:
-                        raise RuntimeError('The listed free download mirrors failed. Last failure: ' + last_failure)
-                    slow_url = mirrors.pop(0)
-                    clicked = False
-                    switch_mirror = False
-                    transfer_started = None
-                    try:
-                        await page.goto(slow_url, wait_until='domcontentloaded', timeout=30000)
-                    except Error:
-                        switch_mirror = True
-                    continue
-                try:
-                    state = (urlsplit(page.url).hostname, await page.title())
-                    if state != last_state:
-                        print(f'  -> browser: {state[1]} ({state[0]})', flush=True)
-                        last_state = state
-                    if slow_url is None and urlsplit(page.url).path == urlsplit(cand.url).path:
-                        links = slow_download_links(await page.content(), cfg.annas_archive_url, cand.extra['md5'])
-                        if links:
-                            slow_url, mirrors = links[0], links[1:]
-                            print('  -> opening free partner download page; complete any verification or wait shown there.', flush=True)
-                            emit('waiting', 'Waiting for the partner download link. Complete verification in the browser if prompted.')
-                            await page.goto(slow_url, wait_until='domcontentloaded', timeout=30000)
-                    current = urlsplit(page.url)
-                    expected = urlsplit(slow_url or '')
-                    if (slow_url and not clicked
-                            and (current.netloc, current.path) == (expected.netloc, expected.path)):
-                        button = page.get_by_role('link', name=re.compile(r'Download now', re.I)).first
-                        copy = page.locator('button[onclick*="clipboard.writeText"], [data-clipboard-text], input[readonly], textarea[readonly]')
-                        ready = await button.is_visible()
-                        if not ready and await copy.count():
-                            ready = await copy.first.is_visible()
-                        if ready:
-                            clicked = True
-                            urls = ready_download_urls(await page.content(), page.url)
-                            if urls:
-                                print('  -> file link is ready; transferring it directly to the app...', flush=True)
-                                try:
-                                    result = await transfer_ready_url(context, page, urls[0], slow_url, tmp, cand)
-                                    if result:
-                                        return result
-                                except MirrorDownloadError as exc:
-                                    last_failure = str(exc)
-                                    print(f'  -> {last_failure}; trying the next free mirror.', flush=True)
-                                    switch_mirror = True
-                                    continue
-                                print('  -> mirror needs a browser step; complete any verification shown.', flush=True)
-                                emit('waiting', 'The file server needs a browser step. Complete any verification shown; the app will continue automatically.')
-                                transfer_started = time.monotonic()
-                                # Use the same tab so failures cannot be lost in a popup.
-                                await page.goto(urls[0], wait_until='domcontentloaded', timeout=30000)
-                            else:
-                                print('  -> starting browser download...', flush=True)
-                                transfer_started = time.monotonic()
-                                await button.click(timeout=5000)
-                except Error:
-                    # Verification redirects replace the document. Let the normal browser
-                    # flow continue; the user can also choose another mirror in this window.
-                    if not context.pages:
-                        raise RuntimeError('Download browser was closed before a file arrived.')
-                await asyncio.sleep(0.5)
+            return await _receive_download(context, cand, tmp, cfg)
         finally:
             with suppress(Exception):
                 await context.close()
 
 
+async def _receive_download(context, cand, tmp, cfg):
+    from playwright.async_api import Error, TimeoutError as BrowserTimeout
+    from .dashboard_browser import CHECK_REQUIRED, VerificationWait
+    unattended = cfg.dashboard_browser is not None and not cfg.show_verification_prompts
+    checks = {}
+    downloads = asyncio.Queue()
+    navigation_errors = []
+    def attach(page):
+        page.on('download', lambda item: downloads.put_nowait(item))
+        def failed(request):
+            failure = request.failure or ''
+            # ERR_ABORTED is normal when navigation turns into a download.
+            if request.is_navigation_request() and failure != 'net::ERR_ABORTED':
+                navigation_errors.append((page, failure))
+        page.on('requestfailed', failed)
+    context.on('page', attach)
+    try:
+        for existing in context.pages:
+            attach(existing)
+        page = context.pages[0] if context.pages else await context.new_page()
+        print("  -> Loading the selected Anna’s Archive record.", flush=True)
+        emit('waiting', 'Loading the source page.')
+        try:
+            await page.goto(cand.url, wait_until='domcontentloaded', timeout=30000)
+        except BrowserTimeout:
+            pass
+        slow_url = None
+        mirrors = []
+        clicked = False
+        switch_mirror = False
+        last_state = None
+        transfer_started = None
+        last_failure = ''
+        while True:
+            if not downloads.empty():
+                item = downloads.get_nowait()
+                print('  -> receiving selected file; validating after transfer...', flush=True)
+                try:
+                    emit('downloading', 'Receiving the selected file through the browser.')
+                    await item.save_as(str(tmp))
+                    return {'download_host': urlsplit(item.url).hostname,
+                            'partner_page': slow_url or '', 'transport': 'browser'}
+                except Error:
+                    print('  -> partner transfer failed; trying the next listed free mirror.', flush=True)
+                    tmp.unlink(missing_ok=True)
+                    switch_mirror = True
+            if not context.pages:
+                raise RuntimeError('Download browser was closed before a file arrived.')
+            if page.is_closed():
+                page = context.pages[0]
+            # A popup's initial request can fail before Playwright emits its
+            # page event. Detect Chrome's error page as well as requestfailed.
+            for tab in list(context.pages):
+                try:
+                    if unattended and await checks.setdefault(tab, VerificationWait()).expired(tab):
+                        if not slow_url:
+                            raise RuntimeError(CHECK_REQUIRED)
+                        navigation_errors.append((tab, CHECK_REQUIRED))
+                        continue
+                    code = tab.locator('#error-code')
+                    if await code.count():
+                        reason = (await code.inner_text(timeout=1000)).strip()
+                        if reason.upper().startswith('NET::ERR_') and not any(p == tab for p, _ in navigation_errors):
+                            navigation_errors.append((tab, reason))
+                except Error:
+                    pass
+            if navigation_errors and slow_url:
+                for failed_page, reason in navigation_errors:
+                    last_failure = reason
+                    print(f'  -> partner connection failed ({reason}); trying the next free mirror.', flush=True)
+                    if failed_page != page:
+                        with suppress(Error):
+                            await failed_page.close()
+                navigation_errors.clear()
+                switch_mirror = True
+            if transfer_started is not None and time.monotonic() - transfer_started > 60:
+                last_failure = 'no file arrived from this mirror within 60 seconds'
+                print('  -> no file arrived; trying the next listed free mirror.', flush=True)
+                switch_mirror = True
+            if switch_mirror:
+                emit('retrying', 'The mirror failed. Trying another listed free mirror.')
+                if not mirrors:
+                    raise RuntimeError('The listed free download mirrors failed. Last failure: ' + last_failure)
+                checks.clear()
+                slow_url = mirrors.pop(0)
+                clicked = False
+                switch_mirror = False
+                transfer_started = None
+                try:
+                    await page.goto(slow_url, wait_until='domcontentloaded', timeout=30000)
+                except Error:
+                    switch_mirror = True
+                continue
+            try:
+                state = (urlsplit(page.url).hostname, await page.title())
+                if state != last_state:
+                    print(f'  -> browser: {state[1]} ({state[0]})', flush=True)
+                    last_state = state
+                if slow_url is None and urlsplit(page.url).path == urlsplit(cand.url).path:
+                    links = slow_download_links(await page.content(), cfg.annas_archive_url, cand.extra['md5'])
+                    if links:
+                        slow_url, mirrors = links[0], links[1:]
+                        print('  -> opening free partner download page.', flush=True)
+                        emit('waiting', 'Waiting for the partner download link.')
+                        await page.goto(slow_url, wait_until='domcontentloaded', timeout=30000)
+                current = urlsplit(page.url)
+                expected = urlsplit(slow_url or '')
+                if (slow_url and not clicked
+                        and (current.netloc, current.path) == (expected.netloc, expected.path)):
+                    button = page.get_by_role('link', name=re.compile(r'Download now', re.I)).first
+                    copy = page.locator('button[onclick*="clipboard.writeText"], [data-clipboard-text], input[readonly], textarea[readonly]')
+                    ready = await button.is_visible()
+                    if not ready and await copy.count():
+                        ready = await copy.first.is_visible()
+                    if ready:
+                        clicked = True
+                        urls = ready_download_urls(await page.content(), page.url)
+                        if urls:
+                            print('  -> file link is ready; transferring it directly to the app...', flush=True)
+                            try:
+                                result = await transfer_ready_url(context, page, urls[0], slow_url, tmp, cand)
+                                if result:
+                                    return result
+                            except MirrorDownloadError as exc:
+                                last_failure = str(exc)
+                                print(f'  -> {last_failure}; trying the next free mirror.', flush=True)
+                                switch_mirror = True
+                                continue
+                            print('  -> mirror needs a browser step.', flush=True)
+                            emit('waiting', 'Waiting for the file server to make the download available.')
+                            transfer_started = time.monotonic()
+                            # Use the same tab so failures cannot be lost in a popup.
+                            await page.goto(urls[0], wait_until='domcontentloaded', timeout=30000)
+                        else:
+                            print('  -> starting browser download...', flush=True)
+                            transfer_started = time.monotonic()
+                            await button.click(timeout=5000)
+            except Error:
+                # Verification redirects replace the document. Let the normal browser
+                # flow continue; the user can also choose another mirror in this window.
+                if not context.pages:
+                    raise RuntimeError('Download browser was closed before a file arrived.')
+            await asyncio.sleep(0.5)
+    finally:
+        if cfg.dashboard_browser is not None:
+            context.remove_listener('page', attach)
+
+
 def download_selected(cand, spec, dest: Path, cfg) -> tuple[Path, str]:
     validate_base_url(cfg.annas_archive_url)
+    if cfg.annas_archive_browser_engine not in ('playwright', 'experimental'):
+        raise ValueError('Set annas_archive_browser_engine to playwright or experimental.')
     md5 = record_md5(cand.url)
     if cand.extra.get('md5') != md5 or cand.fmt not in ('pdf', 'epub'):
         raise ValueError('Invalid selected Anna file.')
@@ -296,8 +316,18 @@ def download_selected(cand, spec, dest: Path, cfg) -> tuple[Path, str]:
         async def bounded():
             return await asyncio.wait_for(_capture_download(cand, tmp, cfg), cfg.annas_archive_download_timeout)
         try:
-            provenance = asyncio.run(bounded())
+            if cfg.dashboard_browser is not None:
+                provenance = cfg.dashboard_browser.run(cfg, cfg.annas_archive_download_timeout,
+                                                       lambda ctx: _receive_download(ctx, cand, tmp, cfg))
+            elif cfg.annas_archive_browser_engine == 'experimental':
+                from .annas_experimental import run_worker
+                provenance = run_worker('download', cfg, url=cand.url, fmt=cand.fmt,
+                                        md5=md5, output=str(tmp.resolve()))
+            else:
+                provenance = asyncio.run(bounded())
         except asyncio.TimeoutError as exc:
+            if cfg.dashboard_browser and not cfg.show_verification_prompts:
+                raise RuntimeError('Anna’s Archive background download timed out.') from exc
             raise RuntimeError(
                 f'Anna download timed out after {cfg.annas_archive_download_timeout:g} seconds. '
                 'Retry and complete the browser steps, or increase annas_archive_download_timeout for a longer wait.'

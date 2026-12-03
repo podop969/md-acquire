@@ -51,6 +51,26 @@ def test_job_reports_live_status_and_keeps_finished_results():
     assert job.status()['elapsed'] == status['elapsed']
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+def test_mixed_batch_is_not_displayed_as_total_failure(reverse):
+    job = Job()
+    events = [dict(stage='failed', key='missing', title='Missing', message='No copy', result='not_found'),
+              dict(stage='saved', key='saved', title='Saved', message='Saved 1 file(s).', result='ok')]
+    def work():
+        for event in reversed(events) if reverse else events:
+            emit(**event)
+        return 1
+    assert job.start('batch', work)
+    deadline = time.monotonic() + 3
+    while job.status()['running'] and time.monotonic() < deadline:
+        time.sleep(.01)
+    status = job.status()
+    assert status['progress']['stage'] == 'mixed'
+    assert status['progress']['title'] == ''
+    assert '1 book(s) saved; 1' in status['progress']['message']
+    assert len(status['results']) == 2
+
+
 @pytest.mark.parametrize('length', [True, False])
 def test_stream_reports_measured_bytes_then_validation(tmp_path, make_spec, fake_client, length):
     data = b'%PDF-' + b'x' * 70000

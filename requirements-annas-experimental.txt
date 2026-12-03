@@ -1,0 +1,5 @@
+-r requirements.txt
+undetected-chromedriver==3.5.5
+selenium>=4.9,<5
+# UC uses distutils, which Python 3.12 obtains through setuptools.
+setuptools>=70,<83

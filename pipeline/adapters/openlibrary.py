@@ -27,20 +27,15 @@ class OpenLibraryAdapter(Adapter):
             params["author"] = spec.authors[0]
         r = client.get("https://openlibrary.org/search.json", params=params)
         if r.status_code != 200:
-            return []
-        try:
-            docs = r.json().get("docs") or []
-        except ValueError:
-            return []
+            raise RuntimeError(f"Catalogue returned HTTP {r.status_code}.")
+        docs = r.json().get("docs") or []
         if not docs and "author" in params:
             # Author narrowing can zero out real editions; retry title-only once.
             params.pop("author")
             r = client.get("https://openlibrary.org/search.json", params=params)
-            if r.status_code == 200:
-                try:
-                    docs = r.json().get("docs") or []
-                except ValueError:
-                    docs = []
+            if r.status_code != 200:
+                raise RuntimeError(f"Catalogue returned HTTP {r.status_code}.")
+            docs = r.json().get("docs") or []
         out: list[Candidate] = []
         for doc in docs:
             access = doc.get("ebook_access") or ""

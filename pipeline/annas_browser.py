@@ -25,6 +25,8 @@ def _playwright():
 
 def lookup(query: str, cfg: Config) -> list[dict]:
     validate_base_url(cfg.annas_archive_url)
+    if cfg.annas_archive_browser_engine not in ('playwright', 'experimental'):
+        raise AnnaSearchError('Set annas_archive_browser_engine to playwright or experimental.')
     if cfg.annas_archive_browser_channel not in ('chrome', 'chromium', 'msedge'):
         raise AnnaSearchError('Set annas_archive_browser_channel to chrome, chromium, or msedge.')
     if not 10 <= cfg.annas_archive_browser_timeout <= 300:
@@ -33,6 +35,14 @@ def lookup(query: str, cfg: Config) -> list[dict]:
         raise AnnaSearchError("An Anna's Archive browser operation is already running. Wait for it or close its window, then retry.")
     context = None
     try:
+        if cfg.dashboard_browser is not None:
+            return cfg.dashboard_browser.search(cfg, query)
+        if cfg.annas_archive_browser_engine == 'experimental':
+            from .annas_experimental import run_worker
+            try:
+                return run_worker('search', cfg, query=query)
+            except RuntimeError as exc:
+                raise AnnaSearchError(str(exc)) from exc
         with _playwright() as pw:
             try:
                 deadline = time.monotonic() + cfg.annas_archive_browser_timeout

@@ -30,8 +30,10 @@ from urllib.parse import parse_qs, urlparse
 
 from .bulk import completed_formats
 from .config import Config
+from .dashboard_browser import DashboardBrowser
 from .spec import parse_file
-from .search import search, add_spec, CATALOGUE_SOURCES
+from .search import search, search_book, add_spec, prepare_spec, CATALOGUE_SOURCES
+from .models import formats_complete
 from .progress import listen, failure_reason
 from . import library
 import mimetypes
@@ -120,7 +122,12 @@ class Job:
                 self.exit_code = 2
                 self.update_progress({'stage': 'failed', 'message': failure_reason(exc)})
             with self.lock:
-                if self.exit_code and self.progress.get('stage') not in ('failed', 'partial'):
+                saved = sum(r.get('result') in ('ok', 'partial') for r in self.results.values())
+                unsuccessful = len(self.results) - saved
+                if saved and unsuccessful:
+                    self.progress.update(stage='mixed', title='', source='', fmt='', received=None, total=None,
+                                         message=f'{saved} book(s) saved; {unsuccessful} could not be downloaded. See each result below.')
+                elif self.exit_code and self.progress.get('stage') not in ('failed', 'partial'):
                     self.progress.update(stage='failed', message='Run finished with failures. See results and log below.')
                 elif not self.exit_code and self.progress.get('stage') not in ('saved', 'partial', 'failed'):
                     self.progress.update(stage='complete', message='Run complete. See the log for details.')
@@ -150,7 +157,8 @@ def _bulk_work(cfg: Config, *, force: bool = False, dry_run: bool = False,
                only: set[str] | None = None) -> Callable[[], int]:
     def work() -> int:
         from . import bulk                    # attribute lookup stays patchable in tests
-        resolutions = bulk.run(cfg, force=force, dry_run=dry_run, only=only)
+        with cfg.dashboard_browser.batch() if cfg.dashboard_browser else contextlib.nullcontext():
+            resolutions = bulk.run(cfg, force=force, dry_run=dry_run, only=only)
         if dry_run:
             return 0                # informational: the printed plan is the product
         failed = sum(1 for r in resolutions if r.status != "ok")
@@ -188,7 +196,8 @@ def spec_rows(cfg: Config) -> tuple[list[dict], list[dict]]:
                 "selected_source": (f"Anna’s Archive · selected {spec.source_format.upper()} file"
                                     if spec.source == 'annas_archive' else ''),
                 "formats": [{"fmt": f, "ok": f in got} for f in spec.formats],
-                "all_done": all(f in got for f in spec.formats),
+                "all_done": formats_complete(spec.formats, got, cfg.download_format_policy),
+                "any_format": cfg.download_format_policy == 'first_available',
             })
     return rows, problems
 
@@ -196,7 +205,7 @@ def spec_rows(cfg: Config) -> tuple[list[dict], list[dict]]:
 _CSS = """\
 .search-panel { margin-bottom: 1.5rem; }
 .search-form { display: flex; gap: .5rem; margin-top: .5rem; }
-.search-form input { min-width: 0; flex: 1; padding: .7rem; border: 1px solid #505164;
+.search-form textarea { min-width: 0; flex: 1; padding: .7rem; border: 1px solid #505164;
   border-radius: 8px; background: #1d1e26; color: #e7e7ee; font: inherit; }
 #search-results { display: grid; gap: .5rem; max-height: 24rem; overflow: auto; }
 .search-result { display: flex; align-items: center; justify-content: space-between;
@@ -237,7 +246,7 @@ td form { margin: 0; }
            font-size: .9rem; text-decoration: none; }
 .files a:hover { text-decoration: underline; }
 .download-status { border: 1px solid #666680; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
-.download-status[data-stage='failed'], .download-status[data-stage='partial'] { border-color: #d99672; }
+.download-status[data-stage='failed'], .download-status[data-stage='partial'], .download-status[data-stage='mixed'] { border-color: #d99672; }
 .download-status progress { width: 100%; }
 footer { color: #70708a; font-size: .82rem; margin-top: 2rem; }
 """
@@ -246,7 +255,11 @@ _JS = """\
 const logEl = document.getElementById('log');
 const buttons = [...document.querySelectorAll('[data-run]')];
 let polling = false;
-function setBusy(b) { buttons.forEach(x => x.disabled = b); }
+function setBusy(b) {
+  buttons.forEach(x => x.disabled = b);
+  document.getElementById('search-submit').disabled = b;
+  document.getElementById('fetch-matches').disabled = b || !batchChoices.some(x => x.book);
+}
 function renderProgress(job) {
   const p = job.progress || {};
   const card = document.getElementById('download-status');
@@ -254,7 +267,7 @@ function renderProgress(job) {
   const labels = {starting: 'Starting', finding: 'Finding files', connecting: 'Connecting',
     waiting: 'Waiting for browser or verification', downloading: 'Downloading',
     validating: 'Checking file', retrying: 'Trying another source', saved: 'Saved',
-    failed: 'Failed', partial: 'Some formats missing', complete: 'Complete'};
+    failed: 'Failed', partial: 'Some formats missing', mixed: 'Partly completed', complete: 'Complete'};
   document.getElementById('download-stage').textContent = labels[p.stage] || '';
   document.getElementById('download-detail').textContent = p.message || '';
   document.getElementById('download-context').textContent =
@@ -304,98 +317,93 @@ async function refreshSpecs() {
     b.addEventListener('click', () => run(b.dataset.run));
   });
 }
-function appendSearchResults(books, results, message) {
-    for (const book of books) {
-      const row = document.createElement('div'); row.className = 'search-result';
-      const info = document.createElement('div');
-      const title = document.createElement('strong'); title.textContent = book.title;
-      const detail = document.createElement('div'); detail.className = 'auth';
-      detail.textContent = [book.authors.join(', '), book.year,
-        book.source === 'annas_archive' ? "Anna's Archive" : book.source,
-        book.listed_format ? 'Listed format: ' + book.listed_format.toUpperCase() : '',
-        book.availability].filter(Boolean).join(' · ');
-      info.append(title, detail);
-      if (book.source_url) {
-        const url = new URL(book.source_url, window.location.origin);
-        if (url.protocol === 'https:' || url.protocol === 'http:') {
-          const link = document.createElement('a'); link.href = url.href;
-          link.textContent = 'View source page'; link.target = '_blank'; link.rel = 'noopener noreferrer';
-          info.append(link);
-        }
-      }
-      const add = document.createElement('button'); add.textContent = 'Add to specs';
-      if (book.source === 'annas_archive' && !['pdf', 'epub'].includes(book.listed_format)) {
-        add.disabled = true; add.textContent = 'PDF/EPUB only';
-        add.title = 'Choose a PDF or EPUB record to download through this app.';
-      }
-      add.setAttribute('aria-label', 'Add ' + book.title + ' to specs');
-      add.addEventListener('click', async () => {
-        add.disabled = true; add.textContent = 'Adding…';
-        try {
-          const response = await fetch('/specs', {method: 'POST',
-            headers: {'Content-Type': 'application/json', 'X-UI-Token': TOKEN}, body: JSON.stringify(book)});
-          const saved = await response.json();
-          if (!response.ok) throw new Error(saved.error || 'Could not add this title.');
-          await refreshSpecs();
-          add.textContent = saved.created ? 'Added ✓' : 'Already added';
-          message.textContent = book.title + (book.source === 'annas_archive'
-            ? ' is in your specs table. Click Fetch to download this selected copy through the browser.'
-            : ' is in your specs table. Click Fetch to look for an open-access copy.');
-        } catch (error) {
-          message.textContent = error.message; add.disabled = false; add.textContent = 'Retry adding';
-        }
-      });
-      row.append(info, add); results.append(row);
-    }
+let batchChoices = [];
+let searching = false;
+function updateFetchButton() {
+  const count = batchChoices.filter(x => x.book).length;
+  const button = document.getElementById('fetch-matches');
+  button.textContent = 'Fetch ' + count + (count === 1 ? ' book' : ' books');
+  button.disabled = searching || polling || !count;
+}
+function appendBookChoices(query, data, results) {
+  const choice = {book: data.selected == null ? null : data.results[data.selected]};
+  batchChoices.push(choice);
+  const row = document.createElement('div'); row.className = 'search-result';
+  const info = document.createElement('div'); info.style.width = '100%';
+  const title = document.createElement('strong'); title.textContent = query;
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', 'Match for ' + query);
+  select.style.cssText = 'display:block;width:100%;margin-top:.5rem;padding:.5rem';
+  const skip = document.createElement('option'); skip.value = '';
+  skip.textContent = data.results.length ? 'Choose a match or leave out of this batch' : data.warnings.length ? 'No selectable matches' : 'No matches found';
+  select.append(skip);
+  data.results.forEach((book, index) => {
+    const option = document.createElement('option'); option.value = String(index);
+    option.textContent = book.title + ' — ' + (book.authors.join(', ') || 'Author unknown') +
+      ' · ' + [...new Set(book.sources)].join(', ');
+    select.append(option);
+  });
+  select.value = data.selected == null ? '' : String(data.selected);
+  select.disabled = !data.results.length;
+  select.addEventListener('change', () => {
+    choice.book = select.value === '' ? null : data.results[Number(select.value)];
+    updateFetchButton();
+  });
+  const note = document.createElement('p'); note.className = 'auth';
+  note.textContent = (data.selected != null ? 'Match selected automatically. ' :
+    data.results.length ? 'Choose a match to include this book. ' : '') + [data.anna_summary, ...data.warnings].filter(Boolean).join(' ');
+  info.append(title, select, note); row.append(info); results.append(row);
 }
 async function searchBooks(event) {
   event.preventDefault();
+  if (searching || polling) return;
   const message = document.getElementById('search-message');
-  const annaMessage = document.getElementById('annas-search-message');
-  const results = document.getElementById('search-results');
-  const submit = document.getElementById('search-submit');
-  if (submit.disabled) return;
-  const query = document.getElementById('search-query').value;
-  const useAnna = document.getElementById('search-form').dataset.annasEnabled === 'true';
-  submit.disabled = true; results.replaceChildren();
-  annaMessage.textContent = useAnna ? 'Searching Anna’s Archive… Complete verification if a browser window opens. You can use other results while it loads.' : '';
-  let count = 0;
-  let pending = useAnna ? 2 : 1;
-  const warnings = [];
-  const updateSummary = () => {
-    message.textContent = (count ? count + ' results. Add a title to your specs below.' :
-      pending ? 'Searching catalogues…' : 'No matches found. Try another title or author.') + ' ' + warnings.join(' ');
-  };
-  updateSummary();
-  async function loadSource(url, options, isAnna) {
-    try {
-      const response = await fetch(url, options);
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Search failed. Please try again.');
-      appendSearchResults(data.results, results, message);
-      count += data.results.length;
-      if (isAnna) {
-        annaMessage.textContent = data.warnings.length ? data.warnings.join(' ') :
-          'Anna’s Archive: ' + data.results.length + ' results.';
-      } else {
-        warnings.push(...data.warnings);
-      }
-    } catch (error) {
-      if (isAnna) annaMessage.textContent = 'Anna’s Archive: ' + error.message;
-      else warnings.push(error.message);
-    } finally {
-      pending -= 1; updateSummary();
-    }
+  const queries = [...new Set(document.getElementById('search-query').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean))];
+  if (!queries.length || queries.length > 20 || queries.some(q => q.length < 2 || q.length > 300)) {
+    message.textContent = 'Enter 1–20 titles, one per line, with 2–300 characters each.'; return;
   }
-  const tasks = [loadSource('/search?q=' + encodeURIComponent(query), undefined, false)];
-  if (useAnna) tasks.push(loadSource('/search/annas', {
-    method: 'POST', headers: {'Content-Type': 'application/json', 'X-UI-Token': TOKEN}, body: JSON.stringify({q: query})
-  }, true));
-  try { await Promise.all(tasks); }
-  finally { submit.disabled = false; }
+  const results = document.getElementById('search-results');
+  results.replaceChildren(); batchChoices = []; searching = true; setBusy(true);
+  document.getElementById('annas-search-message').textContent =
+    document.getElementById('search-form').dataset.annasEnabled === 'true' &&
+    document.getElementById('search-form').dataset.engine !== 'background'
+    ? document.getElementById('verification-panel') ? 'Complete any verification here in the dashboard.' : 'Anna’s Archive may open Chrome. Complete verification there only if prompted.' : '';
+  try {
+    // Serial books keep the dedicated browser session available to each search.
+    for (let index = 0; index < queries.length; index++) {
+      const query = queries[index];
+      message.textContent = 'Searching enabled sources for book ' + (index + 1) + ' of ' + queries.length + ': ' + query;
+      try {
+        const response = await fetch('/search/book', {method: 'POST',
+          headers: {'Content-Type': 'application/json', 'X-UI-Token': TOKEN}, body: JSON.stringify({q: query})});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Search failed.');
+        appendBookChoices(query, data, results);
+      } catch (error) {
+        appendBookChoices(query, {results: [], selected: null, warnings: [error.message]}, results);
+      }
+    }
+    message.textContent = 'Search complete. ' + batchChoices.filter(x => x.book).length +
+      ' of ' + queries.length + ' books selected. Click Fetch to download the selected books.';
+  } finally { searching = false; setBusy(false); updateFetchButton(); }
+}
+async function fetchMatches() {
+  const books = batchChoices.filter(x => x.book).map(x => x.book);
+  if (!books.length || searching || polling) return;
+  setBusy(true);
+  try {
+    const response = await fetch('/fetch', {method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-UI-Token': TOKEN}, body: JSON.stringify({books, format_mode: document.querySelector("#format-mode").value})});
+    const data = await response.json();
+    if (!response.ok || !data.started) throw new Error(data.busy ? 'A download is already running.' : data.error || 'Could not start downloads.');
+    await poll();
+  } catch (error) {
+    document.getElementById('search-message').textContent = error.message;
+  } finally { setBusy(false); updateFetchButton(); }
 }
 window.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('search-form').addEventListener('submit', searchBooks);
+  document.getElementById('fetch-matches').addEventListener('click', fetchMatches);
   document.querySelectorAll('[data-run]').forEach(b =>
     b.addEventListener('click', () => run(b.dataset.run)));
   const j = await (await fetch('/status')).json();
@@ -406,8 +414,11 @@ window.addEventListener('DOMContentLoaded', async () => {
 """
 
 
-def dashboard_html(rows: list[dict], problems: list[dict], status: dict,
-                   token: str = "", *, anna_enabled: bool = False) -> str:
+def dashboard_html(rows: list[dict], problems: list[dict], status: dict, token: str = "", *, anna_enabled: bool = False,
+                   anna_engine: str = 'playwright') -> str:
+    browser_note = ("Experimental Chrome mode is enabled. Browser checks may finish automatically; "
+                    "complete any remaining prompt in the Chrome window."
+                    if anna_enabled and anna_engine == 'experimental' else '')
     out = ["<!doctype html><html lang='en'><head><meta charset='utf-8'>",
            "<meta name='viewport' content='width=device-width, initial-scale=1'>",
            f"<meta name='ui-token' content='{html.escape(token, quote=True)}'>",
@@ -416,14 +427,24 @@ def dashboard_html(rows: list[dict], problems: list[dict], status: dict,
            "<h1>md-acquire <span>— trigger UI</span></h1>",
            "<p><a href='/library'>My library — read downloaded books</a></p>",
            "<section class='search-panel' aria-label='Catalogue search'>",
-           f"<form id='search-form' data-annas-enabled='{str(anna_enabled).lower()}'><label for='search-query'>Find books and papers</label>",
-           "<div class='search-form'><input id='search-query' type='search' required minlength='2' maxlength='300' "
-           "placeholder='Search by title, author, or ISBN'><button id='search-submit' type='submit'>Search</button></div></form>",
+           f"<form id='search-form' data-engine='{html.escape(anna_engine, quote=True)}' data-annas-enabled='{str(anna_enabled).lower()}'><label for='search-query'>Find books and papers</label>",
+           "<div class='search-form'><textarea id='search-query' required minlength='2' maxlength='6020' rows='4' "
+           "placeholder='One book title per line (up to 20)&#10;Pride and Prejudice | Jane Austen&#10;A Tale of Two Cities | Charles Dickens'></textarea>"
+           "<button id='search-submit' type='submit'>Search books</button></div></form>",
            "<p class='auth'>Searches enabled Open Library, Gutenberg, arXiv, and Anna’s Archive sources. "
-           "Anna’s Archive PDF/EPUB selections keep their exact file link for browser downloads. "
-           "Unpaywall checks DOI-based open copies when you fetch. Adding a title does not download it.</p>",
+           "Enter one title per line; optionally add | Author. Clear matches are selected automatically. "
+           "Fetch checks all enabled sources for your chosen format. "
+           "Unpaywall also checks DOI-based open copies during Fetch.</p>",
+           "<label for='format-mode'>Download format</label> <select id='format-mode'>"
+           "<option value='pdf_only'>PDF only</option><option value='pdf_first'>PDF first, allow EPUB</option></select> ",
+           "<button id='fetch-matches' class='go' disabled>Fetch matches</button>",
+           f"<p class='auth'>{browser_note}</p>" if browser_note else '',
            "<p id='search-message' role='status' aria-live='polite'></p>",
            "<p id='annas-search-message' class='auth' role='status' aria-live='polite'></p><div id='search-results'></div></section>",
+           ("<section id='verification-panel' hidden aria-label='Browser verification'><h2>Browser verification</h2>"
+            "<p id='verification-site'></p><img id='verification-frame' tabindex='0' width='1000' height='700' "
+            "style='max-width:100%;height:auto' alt='Interactive verification page. Click the prompt or use Tab, Space and Enter.'>"
+            "</section><script defer src='/assets/verification.js'></script>") if anna_enabled and anna_engine == 'dashboard' else '',
            "<div class='bar'>",
            "<button data-run=\"/run?mode=dry\">Dry run all</button>",
            "<button class='go' data-run=\"/run?mode=run\">Run all (resume)</button>",
@@ -441,7 +462,10 @@ def dashboard_html(rows: list[dict], problems: list[dict], status: dict,
     elif status.get("exit_code") is not None:
         cls = "ok" if status["exit_code"] == 0 else "problems"
         kind = html.escape(status.get("kind") or "job")
-        out.append(f"<div class='{cls}'>last {kind}: exit {status['exit_code']}</div>")
+        saved = sum(r.get('result') in ('ok', 'partial') for r in status.get('results', []))
+        outcome = (f"{saved} saved, {len(status['results']) - saved} not downloaded"
+                   if status.get('results') else f"exit {status['exit_code']}")
+        out.append(f"<div class='{cls}'>last {kind}: {outcome}</div>")
     out.append(f"<div class='count'>{len(rows)} spec(s) &middot; "
                f"{sum(1 for r in rows if r['all_done'])} fully complete</div>")
     out.append("<table><tr><th>title</th><th>formats</th><th></th></tr>")
@@ -451,8 +475,10 @@ def dashboard_html(rows: list[dict], problems: list[dict], status: dict,
             auth_html += f"<div class='auth'>{html.escape(r['selected_source'])}</div>"
         fmt_html = " &middot; ".join(
             f"<span class='{'ok' if f['ok'] else 'pend'}'>"
-            f"{'&#10003; ' if f['ok'] else '&#10007; '}{html.escape(f['fmt'])}"
+            f"{'&#10003; ' if f['ok'] else '' if r.get('any_format') else '&#10007; '}{html.escape(f['fmt'])}"
             "</span>" for f in r["formats"])
+        if r.get('any_format') and len(r['formats']) > 1:
+            fmt_html += "<div class='auth'>One copy needed · PDF preferred</div>"
         btn = (f"<button data-run=\"/run?mode={'force' if r['all_done'] else 'run'}"
                f"&amp;spec={html.escape(r['key'], quote=True)}\">"
                f"{'re-fetch' if r['all_done'] else 'Fetch'}</button>")
@@ -470,8 +496,8 @@ def dashboard_html(rows: list[dict], problems: list[dict], status: dict,
                "<a href='/file?name=wanted.html' target='_blank'>wanted.html (clickable)</a>"
                "<a href='/file?name=manifest.jsonl' target='_blank'>manifest.jsonl</a>"
                "</div>")
-    out.append("<footer>Fetch checks the configured open-access sources and any explicitly selected "
-               "Anna’s Archive file. Anna downloads may need browser interaction. "
+    out.append("<footer>Fetch checks all enabled sources, including Anna’s Archive. "
+               "Anna downloads may need browser verification. "
                "Unresolved titles get manual links in wanted.html.</footer>")
     out.append("<script>" + _JS + "</script>")
     out.append("</main></body></html>")
@@ -492,9 +518,18 @@ def make_handler(config_path: str, job: Job | None = None, *,
     _job = job or _SHARED_JOB
     _token = token or secrets.token_urlsafe(32)
     _allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
-    _json_routes = ('/specs', '/search/annas', '/library/position', '/library/reveal')
+    _json_routes = ('/specs', '/search/annas', '/search/book', '/fetch', '/verification', '/library/look-for-pdf',
+                    '/library/position', '/library/reveal')
+    browser = DashboardBrowser()
+
+    def load_config():
+        cfg = Config.load(config_path)
+        if cfg.in_app_verification:
+            cfg.dashboard_browser = browser
+        return cfg
 
     class Handler(BaseHTTPRequestHandler):
+        dashboard_browser = browser
         server_version = "md-acquire-ui/0.1"
 
         def log_message(self, fmt, *args) -> None:   # keep the console clean
@@ -524,7 +559,7 @@ def make_handler(config_path: str, job: Job | None = None, *,
             u = urlparse(self.path)
             try:
                 if u.path == "/run":
-                    cfg = Config.load(config_path)
+                    cfg = load_config()
                     q = parse_qs(u.query)
                     mode = (q.get("mode") or ["run"])[0]
                     key = (q.get("spec") or [None])[0]
@@ -550,6 +585,7 @@ def make_handler(config_path: str, job: Job | None = None, *,
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
             self.wfile.write(body)
 
@@ -581,7 +617,41 @@ def make_handler(config_path: str, job: Job | None = None, *,
                 if not 0 < size <= 65536:
                     raise ValueError('Invalid request size.')
                 payload = json.loads(self.rfile.read(size))
-                cfg = Config.load(config_path)
+                if self.path == '/verification':
+                    local_hosts = {f'{host}:{self.server.server_port}' for host in ('localhost', '127.0.0.1')}
+                    if self.headers.get('Host') not in local_hosts or origin != 'http://' + self.headers['Host']:
+                        self._json({'error': 'Verification requires the local dashboard.'}, 403)
+                        return
+                    if not isinstance(payload, dict):
+                        raise ValueError('Invalid verification input.')
+                    self._json(browser.interact(payload))
+                    return
+                cfg = load_config()
+                if self.path == '/library/look-for-pdf':
+                    if not isinstance(payload, dict) or not isinstance(payload.get('id'), str):
+                        raise ValueError('Choose an EPUB from the library.')
+                    row, _ = library.book(cfg.out_dir, payload['id'])
+                    if row['format'] != 'epub':
+                        raise ValueError('Choose an EPUB from the library.')
+                    payload = {'books': [row], 'format_mode': 'pdf_only'}
+                if self.path in ('/fetch', '/library/look-for-pdf'):
+                    books = payload.get('books') if isinstance(payload, dict) else None
+                    if not isinstance(books, list) or not 1 <= len(books) <= 20:
+                        raise ValueError('Choose between 1 and 20 books.')
+                    if any(not isinstance(book, dict) for book in books):
+                        raise ValueError('Invalid book selection.')
+                    mode = payload.get('format_mode', 'pdf_only')
+                    cfg.download_format_policy = 'first_available'
+                    books = [dict(book, download_scope='any_source', format_mode=mode, formats=['pdf', 'epub'])
+                             for book in books]
+                    for book in books:
+                        prepare_spec(book)
+                    def work():
+                        keys = {add_spec(book, cfg.specs_dir)[0] for book in books}
+                        return _bulk_work(cfg, only=keys)()
+                    started = _job.start('fetch selected books', work)
+                    self._json({'started': started, 'busy': not started}, 202 if started else 409)
+                    return
                 if self.path in ('/library/position', '/library/reveal'):
                     if not isinstance(payload, dict) or not isinstance(payload.get('id'), str):
                         raise ValueError('Invalid library request.')
@@ -591,11 +661,12 @@ def make_handler(config_path: str, job: Job | None = None, *,
                         library.reveal(cfg.out_dir, payload['id'])
                     self._json({'ok': True})
                     return
-                if self.path == '/search/annas':
+                if self.path in ('/search/annas', '/search/book'):
                     query = payload.get('q') if isinstance(payload, dict) else None
                     if not isinstance(query, str):
                         raise ValueError('Enter a search query.')
-                    self._json(search(query, cfg, sources=('annas_archive',)))
+                    self._json(search_book(query, cfg) if self.path == '/search/book'
+                               else search(query, cfg, sources=('annas_archive',)))
                     return
                 key, created = add_spec(payload, cfg.specs_dir)
                 self._json({'key': key, 'created': created}, 201 if created else 200)
@@ -623,7 +694,7 @@ def make_handler(config_path: str, job: Job | None = None, *,
                             else library.reader_page(_token))
                     self._send(200, page.encode(), 'text/html; charset=utf-8')
                 elif u.path.startswith('/library/'):
-                    root = Config.load(config_path).out_dir
+                    root = load_config().out_dir
                     q = parse_qs(u.query)
                     if u.path == '/library/books':
                         self._json({'books': library.books(root), 'positions': library.positions(root)})
@@ -656,15 +727,17 @@ def make_handler(config_path: str, job: Job | None = None, *,
                     else:
                         raise FileNotFoundError('Library route not found.')
                 elif u.path == "/":
-                    cfg = Config.load(config_path)
+                    cfg = load_config()
                     rows, problems = spec_rows(cfg)
-                    page = dashboard_html(rows, problems, _job.status(), _token,
-                                          anna_enabled='annas_archive' in cfg.adapters)
-                    self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+                    self._send(200, dashboard_html(rows, problems, _job.status(), _token,
+                               anna_enabled='annas_archive' in cfg.adapters,
+                               anna_engine=("dashboard" if cfg.show_verification_prompts else "background")
+                               if cfg.in_app_verification else cfg.annas_archive_browser_engine).encode("utf-8"),
+                               "text/html; charset=utf-8")
                 elif u.path == '/search':
                     query = (parse_qs(u.query).get('q') or [''])[0]
                     try:
-                        self._json(search(query, Config.load(config_path), sources=CATALOGUE_SOURCES))
+                        self._json(search(query, load_config(), sources=CATALOGUE_SOURCES))
                     except ValueError as exc:
                         self._json({'error': str(exc)}, 400)
                 elif u.path == "/status":
@@ -676,7 +749,7 @@ def make_handler(config_path: str, job: Job | None = None, *,
                     if name not in _FILE_WHITELIST:
                         self._json({"ok": False, "error": "not in whitelist"}, 404)
                         return
-                    p = Path(Config.load(config_path).out_dir) / name
+                    p = Path(load_config().out_dir) / name
                     if not p.exists():
                         self._json({"ok": False, "error": f"{name} not written yet"}, 404)
                         return
@@ -722,6 +795,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         srv.server_close()
+        srv.RequestHandlerClass.dashboard_browser.close()
     return 0
 
 

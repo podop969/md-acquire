@@ -9,7 +9,7 @@ from .handoff import manual_links
 from .http import Client
 from .manifest import Manifest
 from .metadata import enrich
-from .models import Candidate, Resolution, WorkSpec
+from .models import Candidate, Resolution, WorkSpec, formats_complete
 from .report import write
 from .spec import load_from
 from .progress import emit, failure_reason
@@ -46,11 +46,17 @@ def run(cfg: Config, spec_paths: list[Path], only: set[str] | None = None,
             emit('finding', 'Finding download links.', source=adapter.name)
             try:
                 found = adapter.lookup(client, spec)
+                if cfg.download_format_policy == 'first_available':
+                    from .adapters.annas_archive import matches_book
+                    title_spec = WorkSpec(spec.key, spec.title)
+                    found = [c for c in found if not c.title or matches_book({'title': c.title}, title_spec)
+                             or c.source == 'annas_archive']  # Anna already checks title and author.
                 candidates += found
                 print(f"  {adapter.name}: {len(found)} candidate(s)")
                 borrow_hints += list(getattr(adapter, "borrow_hints", []) or [])
             except Exception as exc:
                 failures.append(f"{adapter.name}: {failure_reason(exc)}")
+                print(f"  {adapter.name}: search failed — {failure_reason(exc)}")
 
         ranked = _rank(spec, candidates)
         by_fmt: dict[str, list[Candidate]] = {}
@@ -58,13 +64,18 @@ def run(cfg: Config, spec_paths: list[Path], only: set[str] | None = None,
             if cand.fmt not in spec.formats:
                 continue
             by_fmt.setdefault(cand.fmt, []).append(cand)
+        if cfg.download_format_policy == 'first_available':
+            by_fmt = {fmt: by_fmt[fmt] for fmt in ('pdf', 'epub') if fmt in by_fmt}
 
         if not by_fmt:
-            detail = "; ".join(failures) or "no open-access source had a matching copy"
+            requested = " or ".join(fmt.upper() for fmt in spec.formats)
+            detail = f"No matching {requested} returned."
+            if failures:
+                detail += " Could not check: " + "; ".join(failures)
             manual = manual_links(spec)
             resolutions.append(Resolution(spec, "not_found", detail=detail,
                                           hints=hints + borrow_hints, manual=manual))
-            print("  -> not found in open sources (see wanted.md for manual links)")
+            print("  -> no matching candidates from enabled sources (see wanted.md for manual links)")
             emit('failed', detail, result='not_found', source='')
             continue
 
@@ -101,17 +112,31 @@ def run(cfg: Config, spec_paths: list[Path], only: set[str] | None = None,
                     reason = failure_reason(exc)
                     errors.append(f"{fmt}<-{cand.source}: {reason}")
                     emit('retrying', reason + ' Trying another candidate if available.')
-                    print(f"  -> failed {fmt} from {cand.source}: {exc}")
+                    print(f"  -> failed {fmt} from {cand.source}: {reason}")
+            if res.saved and cfg.download_format_policy == 'first_available':
+                break
+        complete = formats_complete(spec.formats, saved_formats, cfg.download_format_policy)
         if not res.saved:
             res.status = "failed"
             res.manual = manual_links(spec)
-        elif set(spec.formats) - saved_formats:
+        elif not complete:
             res.status = 'partial'
-        missing = set(spec.formats) - saved_formats
-        res.detail = '; '.join(filter(None, [', '.join(sources), '; '.join(errors),
-                               'Missing formats: ' + ', '.join(sorted(missing)) if missing else '']))
+        missing = set() if complete else set(spec.formats) - saved_formats
+        outcome = []
+        if res.saved:
+            outcome.append("Saved " + ", ".join(p.suffix[1:].upper() for p in res.saved)
+                           + " from " + ", ".join(sources) + ".")
+        if 'pdf' in spec.formats and 'pdf' not in saved_formats:
+            outcome.append("Matching PDF downloads failed." if 'pdf' in by_fmt
+                           else "No matching PDF returned.")
+        if failures:
+            outcome.append("Could not check: " + "; ".join(failures))
+        outcome.extend(errors)
+        if missing:
+            outcome.append("Missing formats: " + ", ".join(sorted(missing)))
+        res.detail = " ".join(outcome)
         emit('failed' if not res.saved else 'partial' if missing else 'saved',
-             res.detail if missing else f'Saved {len(res.saved)} file(s).', result=res.status)
+             res.detail, result=res.status)
         resolutions.append(res)
 
     write(resolutions, cfg.out_dir)
@@ -121,7 +146,7 @@ def run(cfg: Config, spec_paths: list[Path], only: set[str] | None = None,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         "md-acquire",
-        description="MD-spec downloader for open-access books and papers and selected Anna files. "
+        description="MD-spec downloader using enabled book and paper sources, including Anna's Archive. "
                     "Unresolved works get manual search links in wanted.md.",
     )
     parser.add_argument("--config", default="config.yaml")

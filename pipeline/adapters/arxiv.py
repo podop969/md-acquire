@@ -25,7 +25,7 @@ class ArxivAdapter(Adapter):
             params={"search_query": query, "max_results": 5},
         )
         if r.status_code != 200:
-            return []
+            raise RuntimeError(f"Catalogue returned HTTP {r.status_code}.")
         root = ET.fromstring(r.text)
         out: list[Candidate] = []
         for entry in root.findall("a:entry", NS):
